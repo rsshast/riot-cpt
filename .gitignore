@@ -8,6 +8,9 @@ analysis/
 riot_venv/
 patches/
 
+#hdf5 data
+*.hdf5
+
 # Visualization package files
 .smhist
 
@@ -17,6 +20,7 @@ patches/
 # editor temp files
 *~
 *.swp
+*.out
 
 # Gcov: GCC coverage testing tool- data files
 *.gcno
