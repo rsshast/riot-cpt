@@ -9,6 +9,7 @@
 #include "stopping_power.hpp"
 #include "variables.hpp"
 #include <algorithm>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <filesystem>
@@ -18,6 +19,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <parthenon_mpi.hpp>
 #include <random>
 #include <sstream>
@@ -991,7 +993,7 @@ std::filesystem::path CheckpointPath(const State &state, int cycle) {
        << std::setw(6) << Globals::my_rank << ".txt";
   return std::filesystem::path(state.checkpoint_directory) / name.str();
 }
-std::string PlasmaSignature(Mesh *pm, bool include_population=true) {
+std::string PlasmaSignature(Mesh *pm, std::optional<int> source_target) {
   auto pkg=pm->packages.Get("charon");
   std::ostringstream out;
   out << std::setprecision(std::numeric_limits<Real>::max_digits10)
@@ -1009,11 +1011,25 @@ std::string PlasmaSignature(Mesh *pm, bool include_population=true) {
   const auto mass=species_mass.GetHostMirrorAndCopy();
   const auto charge=species_charge.GetHostMirrorAndCopy();
   for(int s=0;s<pkg->Param<int>("plasma_num_species");++s) out << ' ' << mass(s) << ' ' << charge(s);
-  if(include_population)
+  if (source_target)
     out << ' ' << pkg->Param<bool>("do_population_control")
-        << ' ' << pkg->Param<int>("target_sourcing_population")
+        << ' ' << *source_target
         << ' ' << pkg->Param<Real>("p_roulette");
   return out.str();
+}
+
+std::optional<int> SavedSourceTarget(const std::string &signature) {
+  // V3/V4 signatures end with population-control mode, target, and roulette.
+  const auto end = signature.rfind(' ');
+  if (end == std::string::npos || end == 0) return std::nullopt;
+  const auto separator = signature.rfind(' ', end - 1);
+  if (separator == std::string::npos) return std::nullopt;
+  const char *first = signature.data() + separator + 1;
+  const char *last = signature.data() + end;
+  int target = 0;
+  const auto parsed = std::from_chars(first, last, target);
+  if (parsed.ec != std::errc{} || parsed.ptr != last || target <= 0) return std::nullopt;
+  return target;
 }
 
 void Save(Mesh *pm, const SimTime &tm) {
@@ -1034,7 +1050,8 @@ void Save(Mesh *pm, const SimTime &tm) {
         << pkg->Param<int>("plasma_num_species") << ' '
         << pkg->Param<Real>("alpha_weight") << ' '
         << pkg->Param<Real>("cumulative_alphas_sourced") << '\n'
-        << std::quoted(PlasmaSignature(pm)) << '\n';
+        << std::quoted(PlasmaSignature(pm, pkg->Param<int>("target_sourcing_population")))
+        << '\n';
     out << state->roulette_count_delta << ' ' << state->roulette_energy_delta;
     for(auto p:state->roulette_momentum_delta) out << ' ' << p;
     out << '\n';
@@ -1198,12 +1215,23 @@ void Initialize(ParameterInput *pin, StateDescriptor *pkg) {
             zlo==state->zmin && zhi==state->zmax && ns==pkg->Param<int>("plasma_num_species") &&
             weight==pkg->Param<Real>("alpha_weight") && std::isfinite(cumulative) && cumulative>=0,
             "Incompatible RZ plasma geometry/species/weight checkpoint");
-        std::string signature; in >> std::quoted(signature);
-        PARTHENON_REQUIRE(magic!="RIOT_RZ_PLASMA_V2" || !pkg->Param<bool>("do_population_control"),
+        std::string signature;
+        in >> std::quoted(signature);
+        const bool has_population = magic != "RIOT_RZ_PLASMA_V2";
+        const bool population_control = pkg->Param<bool>("do_population_control");
+        const int source_target = pkg->Param<int>("target_sourcing_population");
+        PARTHENON_REQUIRE(has_population || !population_control,
                           "Legacy RZ plasma checkpoint requires population control off");
-        PARTHENON_REQUIRE(in.good() && signature==PlasmaSignature(pm, (magic=="RIOT_RZ_PLASMA_V3" || magic=="RIOT_RZ_PLASMA_V4")),
+        std::optional<int> signature_target;
+        if (has_population) {
+          // Compare using the saved target. The runtime target governs future births.
+          signature_target = population_control ? SavedSourceTarget(signature)
+                                                : std::optional<int>{source_target};
+          PARTHENON_REQUIRE(signature_target.has_value(), "Invalid RZ checkpoint source target");
+        }
+        PARTHENON_REQUIRE(in.good() && signature == PlasmaSignature(pm, signature_target),
                           "Incompatible RZ plasma stopping/species/depletion/population settings");
-        if((magic=="RIOT_RZ_PLASMA_V3" || magic=="RIOT_RZ_PLASMA_V4")) {
+        if (has_population) {
           in >> state->roulette_count_delta >> state->roulette_energy_delta;
           for(auto &p:state->roulette_momentum_delta) in >> p;
           PARTHENON_REQUIRE(in.good() && std::isfinite(state->roulette_count_delta) &&
@@ -1219,6 +1247,10 @@ void Initialize(ParameterInput *pin, StateDescriptor *pkg) {
           }
         }
         pkg->UpdateParam<Real>("cumulative_alphas_sourced",cumulative);
+        if (Globals::my_rank == 0 && signature_target && *signature_target != source_target)
+          std::cout << "[Charon Restart] geometry=rz cycle=" << tm.ncycle
+                    << " target_sourcing_population=" << *signature_target << " -> "
+                    << source_target << std::endl;
       }
 
       in >> state->deposited >> state->escaped >> state->escaped_count >> state->thermalized;
