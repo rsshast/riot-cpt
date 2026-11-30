@@ -17,6 +17,7 @@ patches/
 # editor temp files
 *~
 *.swp
+*.out
 
 # Gcov: GCC coverage testing tool- data files
 *.gcno
