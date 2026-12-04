@@ -123,8 +123,10 @@ Packages_t RiotDriver::ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
       PARTHENON_REQUIRE(!pin->GetOrAddBoolean("radiation_transport", "fixed_temp_rhs", false),
                         "1T radiation transport must solve for the common material temperature");
     }
-    PARTHENON_REQUIRE(!do_tn || (do_cpt && pin->GetOrAddBoolean("charon", "tn_plasma", false)),
-                      "1T TN requires the CPT tn_plasma burn adapter");
+    if (do_tn && do_cpt) {
+      PARTHENON_REQUIRE(pin->GetOrAddBoolean("charon", "tn_plasma", false),
+                        "1T TN with CPT requires the tn_plasma burn adapter");
+    }
   }
 
   // check for compatibility

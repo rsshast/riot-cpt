@@ -392,6 +392,7 @@ TaskStatus CalculateTNBurnSource(MeshData<Real> *state, MeshData<Real> *src,
       tnburn->Param<ParArray3D<Real>>("product_masses_per_mat_reaction");
   auto num_iso_per_mat = materials->Param<ParArray1D<int>>("num_iso_per_mat");
   const bool source_only = tnburn->Param<bool>("source_only");
+  const bool one_temperature = pmb->packages.Get("riot")->Param<bool>("one_temperature");
 
   // RHS variables; the inputs.  The reaction rates do not depend on much!
   auto v = riot::MakePack<ccbulk::temperature, ccmat::iso, ccmat::volume_fraction,
@@ -403,11 +404,10 @@ TaskStatus CalculateTNBurnSource(MeshData<Real> *state, MeshData<Real> *src,
   using lt = RiotUtils::LoopType<>;
   auto idx_space = lt::GetIndexSpace(IndexDomain::interior, 0, nblocks, state,
                                      parthenon::TopologicalElement::CC);
-  idx_space.template AddPerPointScratch<Real>(3);
+  idx_space.template AddPerPointScratch<Real>(2);
   RiotLoop::outer(
       idx_space, KOKKOS_LAMBDA(const lt::idx_range_t &idx_range, const int b) {
         auto rate = RiotLoop::GetPerPointScratch<Real>(idx_range);
-        auto sigvbar = RiotLoop::GetPerPointScratch<Real>(idx_range);
         auto logt = RiotLoop::GetPerPointScratch<Real>(idx_range);
         const int nmat = v.GetSize(b, ccmat::rho());
 
@@ -442,23 +442,21 @@ TaskStatus CalculateTNBurnSource(MeshData<Real> *state, MeshData<Real> *src,
             auto temp = RiotLoop::make_var_view(idx_range, v, ccbulk::temperature());
             const auto &rd = reaction_data(reaction_list_per_mat(globalmatid, r));
 
-            // Now we're ready to get the rate
-            // First take the logarithm of the temperature
-            // Maybe this should be a fastlog?
-            RiotLoop::inner(idx_range,
-                            [&](const auto kji) { logt(kji) = std::log(temp(kji)); });
-            idx_range.TeamBarrier();
-
-            // Second, get sigmavbar from the table (function of temperature)
             RiotLoop::inner(idx_range, [&](const auto kji) {
-              sigvbar(kji) = rd.SigmaVBar.interpToReal(logt(kji));
-            });
-            idx_range.TeamBarrier();
-
-            // Finally, calculate the rate
-            RiotLoop::inner(idx_range, [&](const auto kji) {
-              rate(kji) = (vfrac(kji) > vol_frac_thresh) * reactant_1(kji) *
-                          reactant_2(kji) * sigvbar(kji) * phase_frac(kji) *
+              rate(kji) = 0;
+              if (vfrac(kji) <= vol_frac_thresh) return;
+              const Real temperature = temp(kji);
+              if (one_temperature) {
+                PARTHENON_REQUIRE(std::isfinite(temperature) && temperature > 0,
+                                  "1T TN requires a positive finite temperature");
+                // Cold cells lie below the tabulated burn range.
+                if (temperature < rd.Temperatures(0)) return;
+                PARTHENON_REQUIRE(temperature <= rd.Temperatures(rd.num_temp - 1),
+                                  "1T TN temperature exceeds the reaction table maximum");
+              }
+              logt(kji) = std::log(temperature);
+              const Real sigvbar = rd.SigmaVBar.interpToReal(logt(kji));
+              rate(kji) = reactant_1(kji) * reactant_2(kji) * sigvbar * phase_frac(kji) *
                           phase_frac(kji) / (vfrac(kji) + 1.0e-100);
             });
             idx_range.TeamBarrier();
@@ -482,6 +480,7 @@ TaskStatus CalculateTNBurnSource(MeshData<Real> *state, MeshData<Real> *src,
             // Source terms related to reactants
             // There is an interpolation here, which perhaps could be split out
             RiotLoop::inner(idx_range, [&](const auto kji) {
+              if (rate(kji) == 0) return;
               int_eng(kji) -= rate(kji) * rd.InputEnergy.interpToReal(logt(kji));
               const Real drho1 = rate(kji) * atomic_mass_reactant_1;
               const Real drho2 = rate(kji) * atomic_mass_reactant_2;
@@ -504,6 +503,7 @@ TaskStatus CalculateTNBurnSource(MeshData<Real> *state, MeshData<Real> *src,
               const Real &atomic_mass_product_p =
                   product_masses_per_mat_reaction(globalmatid, r, p);
               RiotLoop::inner(idx_range, [&](const auto kji) {
+                if (rate(kji) == 0) return;
                 int_eng(kji) +=
                     rate(kji) * rd.EnergyOut[eid].interpToReal(logt(kji)) * mult;
                 const Real drhop = rate(kji) * atomic_mass_product_p * mult;
